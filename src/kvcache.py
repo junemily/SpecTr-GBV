@@ -1,4 +1,5 @@
 import torch
+from transformers import DynamicCache
 
 from .util import norm_logits, sample
 
@@ -30,7 +31,8 @@ class KVCacheModel:
 
     def _forward_with_kvcache(self, input_ids: torch.Tensor) -> torch.Tensor:
         if self.past_key_values is None:
-            outputs = self.model(input_ids, use_cache=True)
+            # Llama in Transformers 4.45 returns legacy tuples without an explicit cache.
+            outputs = self.model(input_ids, past_key_values=DynamicCache(), use_cache=True)
             self.prob_history = self._normalize(outputs.logits)
         else:
             cached_len = self.past_key_values.get_seq_length()
