@@ -1,4 +1,5 @@
 import torch
+from transformers import DynamicCache
 
 from .util import norm_logits, sample
 
@@ -20,6 +21,18 @@ class KVCacheModel:
         self.top_k = top_k
         self.top_p = top_p
         self.past_key_values = None
+        self.prob_start = 0
+        self.prob_history = None
+
+    def start_round(self, prefix_len: int) -> None:
+        """Keep KV state, but store only probability rows used in this round.
+
+        Row zero predicts the first draft token. The last prefix token (the
+        previous correction or bonus) has not yet been passed to the model.
+        """
+        if prefix_len < 1:
+            raise ValueError("A nonempty prefix is required")
+        self.prob_start = prefix_len - 1
         self.prob_history = None
 
     def _normalize(self, logits: torch.Tensor) -> torch.Tensor:
@@ -30,17 +43,20 @@ class KVCacheModel:
 
     def _forward_with_kvcache(self, input_ids: torch.Tensor) -> torch.Tensor:
         if self.past_key_values is None:
-            outputs = self.model(input_ids, use_cache=True)
-            self.prob_history = self._normalize(outputs.logits)
+            self.past_key_values = DynamicCache()
+        cached_len = self.past_key_values.get_seq_length()
+        outputs = self.model(
+            input_ids[:, cached_len:],
+            past_key_values=self.past_key_values,
+            use_cache=True,
+        )
+        # After a fully accepted block the draft cache lags by two tokens.
+        # We need both for KV state, but only the last one's probabilities.
+        skip = max(0, self.prob_start - cached_len)
+        new_probs = self._normalize(outputs.logits[:, skip:])
+        if self.prob_history is None:
+            self.prob_history = new_probs
         else:
-            cached_len = self.past_key_values.get_seq_length()
-            new_input_ids = input_ids[:, cached_len:]
-            outputs = self.model(
-                new_input_ids,
-                past_key_values=self.past_key_values,
-                use_cache=True,
-            )
-            new_probs = self._normalize(outputs.logits)
             self.prob_history = torch.cat((self.prob_history, new_probs), dim=1)
 
         self.past_key_values = outputs.past_key_values
@@ -65,8 +81,10 @@ class KVCacheModel:
 
     @torch.no_grad()
     def rollback(self, end_pos: int) -> None:
+        if end_pos < self.prob_start:
+            raise ValueError("Cannot roll back before the current probability window")
         self.past_key_values.crop(end_pos)
-        self.prob_history = self.prob_history[:, :end_pos, :]
+        self.prob_history = self.prob_history[:, : end_pos - self.prob_start, :]
 
     @torch.no_grad()
     def select_candidate(self, index: int) -> None:

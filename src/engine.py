@@ -111,6 +111,8 @@ class Decoding(ABC):
             prefix_len = prefix.shape[1]
             input_ids = prefix.repeat(K, 1)
 
+            draft_cache.start_round(prefix_len)
+            target_cache.start_round(prefix_len)
             x = draft_cache.generate(input_ids, gamma)
             target_cache.generate(x.to(target_device), 1)
             target_probs = target_cache.prob_history.to(draft_device)
@@ -123,16 +125,16 @@ class Decoding(ABC):
             mb_final = torch.ones(1, device=draft_device)
 
             for j in range(K):
-                probs_s_j = draft_cache.prob_history[j, prefix_len - 1 : prefix_len + gamma]
-                probs_b_j = target_probs[j, prefix_len - 1 : prefix_len + gamma]
+                probs_s_j = draft_cache.prob_history[j]
+                probs_b_j = target_probs[j]
 
                 m_s = torch.ones(1, device=draft_device)
                 m_b = torch.ones(1, device=draft_device)
 
                 for k in range(n - prefix_len + 1):
                     token = x[j, prefix_len + k]
-                    m_s = m_s * draft_cache.prob_history[j, prefix_len + k - 1, token]
-                    m_b = m_b * target_probs[j, prefix_len + k - 1, token]
+                    m_s = m_s * probs_s_j[k, token]
+                    m_b = m_b * probs_b_j[k, token]
 
                 for i in range(n - prefix_len + 1, gamma - 1):
                     token = x[j, prefix_len + i]
@@ -199,8 +201,8 @@ class Decoding(ABC):
                 draft_cache.select_candidate(selected_candidate)
 
             if n < prefix_len + gamma - 1:
-                prob_b = target_cache.prob_history.to(draft_device)[selected_candidate, n]
-                prob_s = draft_cache.prob_history[selected_candidate, n]
+                prob_b = target_probs[selected_candidate, accepted_tokens]
+                prob_s = draft_cache.prob_history[selected_candidate, accepted_tokens]
                 residual = mb_final * prob_b * (
                     one
                     - torch.minimum(
